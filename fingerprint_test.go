@@ -37,12 +37,17 @@ func buildClientHello(t *testing.T, id tls.ClientHelloID) []byte {
 // exactly even where the raw cipher order of a specific capture differs.
 func TestComputeJA3AndJA4KnownBrowsers(t *testing.T) {
 	cases := []struct {
-		id       tls.ClientHelloID
-		ja4      string
-		ja4First string // expected prefix of the raw variant (header)
+		id  tls.ClientHelloID
+		ja4 []string
 	}{
-		{tls.HelloChrome_120, "t13d1516h2_8daaf6152771_02713d6af862", "t13d1516h2_"},
-		{tls.HelloFirefox_120, "t13d1715h2_5b57614c22b0_5c2c66f702b0", "t13d1715h2_"},
+		// Chrome 120 uses BoringSSL-style padding: the extension is present
+		// only when the unpadded ClientHello is shorter than 512 bytes, which
+		// varies with the random GREASE ECH payload.
+		{tls.HelloChrome_120, []string{
+			"t13d1516h2_8daaf6152771_02713d6af862",
+			"t13d1517h2_8daaf6152771_b1ff8ab2d16f",
+		}},
+		{tls.HelloFirefox_120, []string{"t13d1715h2_5b57614c22b0_5c2c66f702b0"}},
 	}
 	for _, tc := range cases {
 		raw := buildClientHello(t, tc.id)
@@ -59,11 +64,19 @@ func TestComputeJA3AndJA4KnownBrowsers(t *testing.T) {
 		if ja32 != ja3 || hash2 != ja3Hash {
 			t.Errorf("%v: JA3 not deterministic", tc.id.Str())
 		}
-		if ja4 != tc.ja4 {
-			t.Errorf("%v: JA4 = %q, want %q", tc.id.Str(), ja4, tc.ja4)
+		matched := false
+		for _, want := range tc.ja4 {
+			if ja4 == want {
+				matched = true
+				break
+			}
 		}
-		if !strings.HasPrefix(ja4Raw, tc.ja4First) {
-			t.Errorf("%v: JA4 raw = %q, want prefix %q", tc.id.Str(), ja4Raw, tc.ja4First)
+		if !matched {
+			t.Errorf("%v: JA4 = %q, want one of %q", tc.id.Str(), ja4, tc.ja4)
+		}
+		ja4First := ja4[:strings.IndexByte(ja4, '_')]
+		if !strings.HasPrefix(ja4Raw, ja4First) {
+			t.Errorf("%v: JA4 raw = %q, want prefix %q", tc.id.Str(), ja4Raw, ja4First)
 		}
 		// The JA3 of different browsers must differ.
 	}

@@ -245,7 +245,11 @@ func TestFingerprintHTTP1(t *testing.T) {
 	// (ServerName is an IP here, so no SNI is sent: "i", and the SNI
 	// extension is dropped from the count. ForceHTTP1 switches the ALPN
 	// to http/1.1 only: "h1".)
-	if got := r.Fingerprint.TLS.JA4; got != "t13i1515h1_8daaf6152771_02713d6af862" {
+	// Chrome's BoringSSL-style padding extension is only sent when the
+	// unpadded ClientHello is shorter than 512 bytes, which varies with the
+	// random GREASE ECH payload, so accept both variants.
+	if got := r.Fingerprint.TLS.JA4; got != "t13i1515h1_8daaf6152771_02713d6af862" &&
+		got != "t13i1516h1_8daaf6152771_b1ff8ab2d16f" {
 		t.Errorf("JA4 = %q, want the real Chrome 120 fingerprint", got)
 	}
 	if r.Fingerprint.HTTP2 != nil {
