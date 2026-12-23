@@ -435,8 +435,22 @@ func (t *Transport) Clone() *Transport {
 		PseudoHeaderOrder:      slices.Clone(t.PseudoHeaderOrder),
 		ConnectionFlow:         t.ConnectionFlow,
 
+		ClientHelloID:               t.ClientHelloID,
+		ForceHTTP1:                  t.ForceHTTP1,
+		WithRandomTLSExtensionOrder: t.WithRandomTLSExtensionOrder,
+		HTTP2Settings:               slices.Clone(t.HTTP2Settings),
+		HTTP2HeaderTableSize:        t.HTTP2HeaderTableSize,
+		HTTP2InitialWindowSize:      t.HTTP2InitialWindowSize,
+		HTTP2MaxHeaderListSize:      t.HTTP2MaxHeaderListSize,
+		HTTP2Priorities:             slices.Clone(t.HTTP2Priorities),
+		HTTP2ConnectionFlow:         t.HTTP2ConnectionFlow,
+
 		LenientResponseHeaders:    t.LenientResponseHeaders,
 		CaptureRawResponseHeaders: t.CaptureRawResponseHeaders,
+	}
+	if t.HTTP2HeaderPriority != nil {
+		p := *t.HTTP2HeaderPriority
+		t2.HTTP2HeaderPriority = &p
 	}
 	if t.TLSClientConfig != nil {
 		t2.TLSClientConfig = t.TLSClientConfig.Clone()
