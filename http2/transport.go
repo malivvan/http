@@ -165,6 +165,11 @@ type Transport struct {
 	// waiting for their turn.
 	StrictMaxConcurrentStreams bool
 
+	// CaptureRawResponseHeaders, if true, fills Response.RawHeaders with
+	// the response's regular header fields in the order received. HTTP/2
+	// sends names in lowercase, so that is the case recorded.
+	CaptureRawResponseHeaders bool
+
 	// t1, if non-nil, is the standard library Transport using
 	// this transport. Its settings are used (but not its
 	// RoundTrip method, etc).
@@ -183,6 +188,14 @@ type Priority struct {
 // be careful what you are doing here...
 func (t *Transport) GetT1() *http.Transport {
 	return t.t1
+}
+
+// SetT1 sets the HTTP/1 Transport whose settings, such as
+// ResponseHeaderTimeout and DisableKeepAlives, this transport uses.
+// Unlike ConfigureTransports, it does not modify t1.
+// It must be called before the transport is first used.
+func (t *Transport) SetT1(t1 *http.Transport) {
+	t.t1 = t1
 }
 
 func (t *Transport) maxHeaderListSize() uint32 {
@@ -333,6 +346,7 @@ type ClientConn struct {
 
 	hbuf             bytes.Buffer // HPACK encoder writes into this
 	henc             *hpack.Encoder
+	hencMaxTableSize uint32 // effective max dynamic table size currently applied to henc (guarded by mu, like henc)
 	highestPromiseID uint32 // highest promise id so far received from server
 
 	idleTimeout time.Duration // or 0 for never
@@ -349,6 +363,7 @@ type ClientConn struct {
 
 	mu                    sync.Mutex // guards following
 	nextStreamID          uint32
+	firstStreamID         uint32 // nextStreamID before any request: 1 unless InitialStreamID, AllowHTTP or Priorities moved it
 	peerMaxHeaderListSize uint64
 	pendingRequests       int                       // requests blocked and waiting to be sent because len(streams) == maxConcurrentStreams
 	pings                 map[[8]byte]chan struct{} // in flight ping data to notification channel
@@ -459,7 +474,7 @@ func (cs *clientStream) cancelStream() {
 	cs.didReset = true
 	cc.mu.Unlock()
 
-	if didReset {
+	if !didReset {
 		cc.writeStreamReset(cs.ID, ErrCodeCancel, nil)
 		cc.forgetStreamID(cs.ID)
 	}
@@ -815,8 +830,13 @@ func (t *Transport) newClientConn(c net.Conn, addr string, singleUse bool) (*Cli
 	// FIX: Initialize dynamic flow control variables correctly
 	// ------------------------------------------------------------------
 
-	// 1. Determine Stream Flow (default to 4MB if not set in profile)
-	cc.streamFlow = transportDefaultStreamFlow
+	// 1. Determine Stream Flow. This has to match the window the peer will
+	// actually use: we only ever tell it about our window via
+	// SETTINGS_INITIAL_WINDOW_SIZE, so when the profile does not set that
+	// setting the peer stays on the RFC 7540 default and we must too.
+	// Claiming a larger window than we advertised makes the refresh
+	// threshold below unreachable and stalls the stream forever.
+	cc.streamFlow = initialWindowSize
 	if v, ok := t.Settings[SettingInitialWindowSize]; ok && v != 0 {
 		cc.streamFlow = v
 	}
@@ -865,9 +885,14 @@ func (t *Transport) newClientConn(c net.Conn, addr string, singleUse bool) (*Cli
 
 	cc.fr.MaxHeaderListSize = t.maxHeaderListSize()
 
-	// TODO: SetMaxDynamicTableSize, SetMaxDynamicTableSizeLimit on
-	// henc in response to SETTINGS frames?
 	cc.henc = hpack.NewEncoder(&cc.hbuf)
+	// The encoder starts at the HPACK protocol-default dynamic table size
+	// (4096). We only ever shrink it in response to a peer SETTINGS frame
+	// advertising a smaller SETTINGS_HEADER_TABLE_SIZE (see processSettings);
+	// we never grow above 4096, matching browser encoders. Tracking the
+	// currently-applied size lets us avoid emitting a spurious Dynamic Table
+	// Size Update when the peer allows >= 4096 (the common case).
+	cc.hencMaxTableSize = initialHeaderTableSize
 
 	if t.AllowHTTP {
 		cc.nextStreamID = 3
@@ -914,6 +939,11 @@ func (t *Transport) newClientConn(c net.Conn, addr string, singleUse bool) (*Cli
 		cc.fr.WritePriority(priority.StreamID, priority.PriorityParam)
 		cc.nextStreamID = priority.StreamID + 2
 	}
+
+	// The first stream is not always 1, so remember where this connection
+	// starts. idleStateLocked uses it to tell an unused connection from a
+	// used one.
+	cc.firstStreamID = cc.nextStreamID
 
 	// Use the dynamic connection flow value we calculated earlier
 	cc.inflow.add(int32(cc.connFlow) + int32(initialWindowSize))
@@ -993,7 +1023,7 @@ func (cc *ClientConn) idleState() clientConnIdleState {
 }
 
 func (cc *ClientConn) idleStateLocked() (st clientConnIdleState) {
-	if cc.singleUse && cc.nextStreamID > 1 {
+	if cc.singleUse && cc.nextStreamID > cc.firstStreamID {
 		return
 	}
 	var maxConcurrentOkay bool
@@ -1010,7 +1040,7 @@ func (cc *ClientConn) idleStateLocked() (st clientConnIdleState) {
 	st.canTakeNewRequest = cc.goAway == nil && !cc.closed && !cc.closing && maxConcurrentOkay &&
 		int64(cc.nextStreamID)+2*int64(cc.pendingRequests) < math.MaxInt32 &&
 		!cc.tooIdleLocked()
-	st.freshConn = cc.nextStreamID == 1 && st.canTakeNewRequest
+	st.freshConn = cc.nextStreamID == cc.firstStreamID && st.canTakeNewRequest
 
 	return
 }
@@ -1259,9 +1289,12 @@ func (cc *ClientConn) roundTrip(req *http.Request) (res *http.Response, gotErrAf
 	// we send: HEADERS{1}, CONTINUATION{0,} + DATA{0,} (DATA is
 	// sent by writeRequestBody below, along with any Trailers,
 	// again in form HEADERS{1}, CONTINUATION{0,})
-	hdrs, err := cc.encodeHeaders(req, requestedGzip, trailers, contentLen)
+	hdrs, isEncoderBroken, err := cc.encodeRequestHeaders(req, requestedGzip, trailers, contentLen)
 	if err != nil {
 		cc.mu.Unlock()
+		if isEncoderBroken {
+			go cc.Shutdown(context.Background())
+		}
 
 		return nil, false, err
 	}
@@ -1736,6 +1769,26 @@ func isNormalConnect(req *http.Request) bool {
 }
 
 // requires cc.mu be held.
+// encodeRequestHeaders encodes req's headers; cc.mu must be held. A panic in
+// the HPACK encoder used to unwind with cc.mu still held, which locked the
+// connection for good: its read loop and every later request waited forever.
+// After such a panic the encoder's dynamic table no longer matches the peer's,
+// so the connection takes no new requests (the caller shuts it down once its
+// streams finish) and the request fails with errClientConnUnusable, which
+// RoundTrip retries on another connection.
+func (cc *ClientConn) encodeRequestHeaders(req *http.Request, addGzipHeader bool, trailers string, contentLength int64) (hdrs []byte, isEncoderBroken bool, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			cc.closing = true
+			cc.vlogf("http2: encoding request headers panicked, retiring connection: %v", r)
+			hdrs, isEncoderBroken, err = nil, true, errClientConnUnusable
+		}
+	}()
+	hdrs, err = cc.encodeHeaders(req, addGzipHeader, trailers, contentLength)
+
+	return hdrs, false, err
+}
+
 func (cc *ClientConn) encodeHeaders(req *http.Request, addGzipHeader bool, trailers string, contentLength int64) ([]byte, error) {
 	cc.hbuf.Reset()
 
@@ -1784,6 +1837,41 @@ func (cc *ClientConn) encodeHeaders(req *http.Request, addGzipHeader bool, trail
 		}
 	}
 
+	// Clone, augment and sort the headers once up front: enumerateHeaders
+	// below is called twice (once to count the header list size, once to
+	// write), and this work is identical between the two passes. Cloning
+	// also keeps the added content-length and accept-encoding headers off
+	// the caller's req.Header.
+	hdrs := req.Header.Clone()
+	if hdrs == nil {
+		hdrs = make(http.Header)
+	}
+	// Content-Length comes from the request, not from the caller's header map, as in net/http.
+	for k := range hdrs {
+		if strings.EqualFold(k, "content-length") {
+			delete(hdrs, k)
+		}
+	}
+	if shouldSendReqContentLength(req.Method, contentLength) {
+		hdrs["content-length"] = []string{strconv.FormatInt(contentLength, 10)}
+	}
+
+	// Does not include accept-encoding header if its defined in req.Header
+	if _, ok := hdrs["accept-encoding"]; !ok && addGzipHeader {
+		hdrs["accept-encoding"] = []string{"gzip, deflate, br, zstd"}
+	}
+
+	var kvs []http.HeaderKeyValues
+	if headerOrder, ok := hdrs[http.HeaderOrderKey]; ok {
+		order := make(map[string]int, len(headerOrder))
+		for i, v := range headerOrder {
+			order[v] = i
+		}
+		kvs, _ = hdrs.SortedKeyValuesBy(order, nil)
+	} else {
+		kvs, _ = hdrs.SortedKeyValues(nil)
+	}
+
 	enumerateHeaders := func(f func(name, value string)) {
 		// 8.1.2.3 Request Pseudo-Header Fields
 		// The :path pseudo-header field includes the path and query parts of the
@@ -1817,7 +1905,7 @@ func (cc *ClientConn) encodeHeaders(req *http.Request, addGzipHeader bool, trail
 				case ":authority":
 					f(":authority", host)
 				case ":method":
-					f(":method", req.Method)
+					f(":method", m)
 				case ":path":
 					if req.Method != "CONNECT" {
 						f(":path", path)
@@ -1838,31 +1926,8 @@ func (cc *ClientConn) encodeHeaders(req *http.Request, addGzipHeader bool, trail
 			f("trailer", trailers)
 		}
 
-		// Should clone, because this function is called twice; to read and to write.
-		// If headers are added to the req, then headers would be added twice.
-		hdrs := req.Header.Clone()
-		if _, ok := req.Header["content-length"]; !ok && shouldSendReqContentLength(req.Method, contentLength) {
-			hdrs["content-length"] = []string{strconv.FormatInt(contentLength, 10)}
-		}
-
-		// Does not include accept-encoding header if its defined in req.Header
-		if _, ok := hdrs["accept-encoding"]; !ok && addGzipHeader {
-			hdrs["accept-encoding"] = []string{"gzip, deflate, br"}
-		}
-
 		// Formats and writes headers with f function
 		var didUA bool
-		var kvs []http.HeaderKeyValues
-
-		if headerOrder, ok := hdrs[http.HeaderOrderKey]; ok {
-			order := make(map[string]int)
-			for i, v := range headerOrder {
-				order[v] = i
-			}
-			kvs, _ = hdrs.SortedKeyValuesBy(order, make(map[string]bool))
-		} else {
-			kvs, _ = hdrs.SortedKeyValues(make(map[string]bool))
-		}
 
 		for _, kv := range kvs {
 			if len(kv.Values) == 0 {
@@ -1916,7 +1981,7 @@ func (cc *ClientConn) encodeHeaders(req *http.Request, addGzipHeader bool, trail
 					kv.Values = kv.Values[:1]
 				}
 
-				if kv.Values[0] == "" {
+				if len(kv.Values) == 0 || kv.Values[0] == "" {
 					continue
 				}
 			}
@@ -2327,6 +2392,12 @@ func (rl *clientConnReadLoop) handleResponse(cs *clientStream, f *MetaHeadersFra
 		StatusCode: statusCode,
 		Status:     status + " " + http.StatusText(statusCode),
 	}
+	if rl.cc.t.CaptureRawResponseHeaders {
+		res.RawHeaders = make([]http.RawHeader, 0, len(regularFields))
+		for _, hf := range regularFields {
+			res.RawHeaders = append(res.RawHeaders, http.RawHeader{Name: hf.Name, Value: hf.Value})
+		}
+	}
 	for _, hf := range regularFields {
 		key := http.CanonicalHeaderKey(hf.Name)
 		if key == "Trailer" {
@@ -2497,7 +2568,7 @@ func (b transportResponseBody) Read(p []byte) (n int, err error) {
 		// stream.
 
 		// Use dynamic streamFlow logic
-		unsent := int(cc.streamFlow) - int(cs.inflow.available()) + cs.bufPipe.Len()
+		unsent := int(cc.streamFlow) - int(cs.inflow.available()) - cs.bufPipe.Len()
 
 		// ------------------------------------------------------------------
 		// FIX: Adaptive Logic
@@ -2506,7 +2577,10 @@ func (b transportResponseBody) Read(p []byte) (n int, err error) {
 
 		// Check if the configured initial window is small (e.g. Firefox's 128KB or 65KB).
 		// If so, we need to be aggressive with updates.
-		isSmallWindow := cc.initialWindowSize < 1048576 // < 1MB
+		//
+		// This is about the window we advertised, cc.streamFlow. The similarly
+		// named cc.initialWindowSize is the peer's: it limits what we send.
+		isSmallWindow := cc.streamFlow < 1048576 // < 1MB
 
 		if isSmallWindow {
 			if unsent > aggressiveThreshold {
@@ -2545,7 +2619,11 @@ func (b transportResponseBody) Close() error {
 	cs := b.cs
 	cc := cs.cc
 
-	serverSentStreamEnd := cs.bufPipe.Err() == io.EOF
+	pipeErr := cs.bufPipe.Err()
+	if pipeErr == errClosedResponseBody {
+		return nil
+	}
+	serverSentStreamEnd := pipeErr == io.EOF
 	unread := cs.bufPipe.Len()
 
 	if unread > 0 || !serverSentStreamEnd {
@@ -2592,12 +2670,12 @@ func (rl *clientConnReadLoop) processData(f *DataFrame) error {
 		// we canceled, but not things which were closed normally
 		// by the peer? Tough without accumulating too much state.
 
-		// But at least return their flow control:
+		// But at least return their flow control. These bytes were
+		// never taken from cc.inflow (only a known stream's take does
+		// that), so hand them back to the peer without adding them
+		// to cc.inflow; adding them would let it drift above the real
+		// connection window.
 		if f.Length > 0 {
-			cc.mu.Lock()
-			cc.inflow.add(int32(f.Length))
-			cc.mu.Unlock()
-
 			cc.wmu.Lock()
 			cc.fr.WriteWindowUpdate(0, uint32(f.Length))
 			cc.bw.Flush()
@@ -2765,12 +2843,35 @@ func (rl *clientConnReadLoop) processSettings(f *SettingsFrame) error {
 			cc.cond.Broadcast()
 
 			cc.initialWindowSize = s.Val
+		case SettingHeaderTableSize:
+			// Honor the peer's advertised maximum HPACK dynamic table size
+			// for our request-header encoder (RFC 7541 §4.2 / §6.3). henc is
+			// guarded by cc.mu, which is held here.
+			//
+			// We cap the effective size at the protocol default (4096) — real
+			// browser encoders do not use larger dynamic tables — and only
+			// touch the encoder when the effective size actually changes.
+			// Consequently the common case, where the peer allows >= 4096, is
+			// a no-op and emits NO Dynamic Table Size Update, keeping our HPACK
+			// byte stream identical to a browser that stays at the default.
+			// The change bites only when a peer advertises a table size < 4096
+			// (e.g. 0): previously the encoder kept indexing up to 4096 in
+			// violation of the peer's limit; now it correctly shrinks and
+			// signals the update.
+			effectiveTableSize := s.Val
+			if effectiveTableSize > initialHeaderTableSize {
+				effectiveTableSize = initialHeaderTableSize
+			}
+			if effectiveTableSize != cc.hencMaxTableSize {
+				cc.henc.SetMaxDynamicTableSize(effectiveTableSize)
+				cc.hencMaxTableSize = effectiveTableSize
+			}
 		case SettingEnableConnectProtocol:
 			if err := s.Valid(); err != nil {
 				return err
 			}
 		default:
-			// TODO(bradfitz): handle more settings? SETTINGS_HEADER_TABLE_SIZE probably.
+			// TODO(bradfitz): handle more settings?
 			cc.vlogf("Unhandled Setting: %v", s)
 		}
 
