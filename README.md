@@ -2,7 +2,7 @@
 
 A Go HTTP client and server library with browser impersonation, TLS and HTTP/2 fingerprint customization, ordered headers, content-encoding support, and incoming connection fingerprinting. It remains largely compatible with the standard net/http package while adding controls for realistic browser behavior.
 
-- `.` github.com/bogdanfinn/fhttp v0.6.8
+- `.` github.com/bogdanfinn/fhttp v0.7.4
 - `./websocket` github.com/malivvan/http/websocket v1.8.15
 
 > `./websocket` was adapted to improve fingerprinting and spoofing
@@ -110,7 +110,7 @@ Although the header key is capitalized, the header order slice must be in lowerc
 
 ### Connection settings
 
-fhhtp has Chrome-like connection settings, as shown below:
+fhttp has Chrome-like connection settings, as shown below:
 
 ```text
 SETTINGS_HEADER_TABLE_SIZE = 65536 (2^16)
@@ -134,9 +134,21 @@ SETTINGS_MAX_HEADER_LIST_SIZE = 10485760
 
 The ENABLE_PUSH implementation was merged from [this Pull Request](https://go-review.googlesource.com/c/net/+/181497/).
 
-### gzip, deflate, and br encoding
+### gzip, deflate, br, and zstd encoding
 
-`gzip`, `deflate`, and `br` encoding are all supported by the package.
+`gzip`, `deflate`, `br`, and `zstd` encoding are all supported by the package.
+Responses are decompressed transparently based on their `Content-Encoding`
+unless `Transport.DisableCompression` is set.
+
+### Response headers
+
+`Transport.LenientResponseHeaders` makes HTTP/1.x clients skip malformed
+header lines instead of failing the response.
+
+`Transport.CaptureRawResponseHeaders` (and the `CaptureRawResponseHeaders`
+field on `http2.Transport`) fills `Response.RawHeaders` with the response
+header fields in wire order and their original case, while `Response.Header`
+remains populated as usual.
 
 ### Pseudo header order
 
